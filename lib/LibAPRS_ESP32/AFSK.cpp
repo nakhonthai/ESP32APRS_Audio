@@ -971,6 +971,9 @@ void afskSetModem(uint8_t val, bool bpf, uint16_t timeSlot, uint16_t preamble, u
 #endif
   rxFe.firState = true; // decimation FIR keeps its history across blocks (S3/C3/C6)
   rxFe.alwaysFeed = true; // demodulate every block: the level detector missed signals under 10 mV RMS
+  rxFe.agcMode = RXFE_AGC_FIXED; // the v1.8d AGC climbed to x10 in the silence between packets
+  rxFe.fixedGain = RXFE_DEFAULT_GAIN;
+  rxFe.agcGain = RXFE_DEFAULT_GAIN;
   log_d("Modem: %d, SampleRate: %d, BlockSize: %d", ModemConfig.modem, SAMPLERATE, BLOCK_SIZE);
   ModemConfig.usePWM = 1;
   ModemInit();

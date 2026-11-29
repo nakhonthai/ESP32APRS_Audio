@@ -338,3 +338,50 @@ TEST(rxfrontend_always_feed_weak_signal)
     CHECK_EQ_INT(weakDecoded(false, 300), 1); // loud: both
     CHECK_EQ_INT(weakDecoded(true, 300), 1);
 }
+
+// Constant gain: same gain on every block (no climb in silence); a loud or quiet packet after 10 s
+// of silence is decoded exactly once (v1.8d: AGC at x10 when the packet starts)
+#include "AX25.h"
+std::vector<float> hostResample(const std::vector<float> &in, double inRate, double outRate, double cutoffHz);
+static uint8_t silenceBitmap(uint8_t agcMode, double mVpeak, bool fir = true, size_t silence = 28800 * 10)
+{
+    hostModemSetup(HOST_MODEM_1200, 2, false);
+    std::vector<uint8_t> dac = hostTransmit({"N0CALL-9>APE32A,WIDE1-1:>after a long silence"});
+    static float work[576];
+    RxFrontEnd fe;
+    rxFeInit(&fe, work, 576, 3, false, false, cali); // S3: raw counts, 28.8 kHz
+    fe.alwaysFeed = true;
+    fe.firState = fir;
+    fe.agcMode = agcMode;
+    fe.fixedGain = RXFE_DEFAULT_GAIN;
+    if (agcMode == RXFE_AGC_FIXED)
+        fe.agcGain = RXFE_DEFAULT_GAIN;
+    std::vector<int16_t> raw(silence, 2155); // silence at the bias (500 mV)
+    std::vector<float> f;
+    for (uint8_t d : dac)
+        f.push_back((d - 127.5f) / 128.0f);
+    for (float x : hostResample(f, 38400.0, 28800.0, 12000.0)) // 38.4 kHz DAC -> 28.8 kHz ADC
+        raw.push_back((int16_t)std::lround((500 + x * mVpeak) * 4095.0 / 950.0));
+    raw.insert(raw.end(), 28800, 2155);
+    Ax25ClearReceivedFrameBitmap();
+    uint8_t bm = 0;
+    for (size_t b = 0; b + 576 <= raw.size(); b += 576)
+    {
+        for (int i = 0; i < 576; i++)
+            rxFePush(&fe, raw[b + i]);
+        rxFeEndBlock(&fe, [](int16_t s, uint16_t m) { MODEM_DECODE(s, m); });
+        bm |= Ax25GetReceivedFrameBitmap();
+        Ax25ClearReceivedFrameBitmap();
+        if (agcMode == RXFE_AGC_FIXED)
+            CHECK(fe.agcGain == RXFE_DEFAULT_GAIN);
+    }
+    CHECK_EQ_INT(hostReadFrames().size(), 1);
+    return bm;
+}
+TEST(rxfrontend_fixed_gain_after_silence)
+{
+    // decoded once (checked inside), gain constant; which demodulator gets a single clean packet
+    // first varies with tiny changes, so only "at least one" is checked
+    CHECK(silenceBitmap(RXFE_AGC_FIXED, 450) != 0);
+    CHECK(silenceBitmap(RXFE_AGC_FIXED, 30) != 0);
+}

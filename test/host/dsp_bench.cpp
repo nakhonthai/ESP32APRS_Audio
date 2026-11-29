@@ -13,7 +13,8 @@
 //   noagc  : AGC off
 //   fir    : FIR keeps its state across blocks
 //   feed   : modem fed even when the level detector says "no signal"
-//   fixed  : noagc + fir + feed
+//   fixed  : all fixes: constant gain x8 (RXFE_DEFAULT_GAIN) + fir + feed
+//   --set agc: gain strategies (v1.8d AGC, none, fixed x2/x4/x8/x16) with fir + feed
 //
 // matrix: synthetic packets from the firmware's own modulator, each with a unique text, so every
 // decoded frame is checked: expected, duplicate (same frame twice) or false (not sent).
@@ -64,12 +65,19 @@ struct Variant
     const char *name;
     uint8_t agc;
     bool fir, feed;
-    float gain; // RXFE_AGC_FIXED gain, RXFE_AGC_HOLD maximum
+    float gain; // RXFE_AGC_FIXED gain
 };
 static std::vector<Variant> VARIANTS = {
     {"v18d", RXFE_AGC_LEGACY, false, false, 0}, {"noagc", RXFE_AGC_OFF, false, false, 0},
     {"fir", RXFE_AGC_LEGACY, true, false, 0},   {"feed", RXFE_AGC_LEGACY, false, true, 0},
-    {"fixed", RXFE_AGC_OFF, true, true, 0},
+    {"fixed", RXFE_AGC_FIXED, true, true, RXFE_DEFAULT_GAIN}, // firmware default after these fixes
+};
+// --set agc: gain strategies, all with the FIR state and the modem always fed
+static const std::vector<Variant> AGC_SET = {
+    {"v18d", RXFE_AGC_LEGACY, false, false, 0}, {"legacy", RXFE_AGC_LEGACY, true, true, 0},
+    {"off", RXFE_AGC_OFF, true, true, 0},       {"fix2", RXFE_AGC_FIXED, true, true, 2},
+    {"fix4", RXFE_AGC_FIXED, true, true, 4},    {"fix8", RXFE_AGC_FIXED, true, true, 8},
+    {"fix16", RXFE_AGC_FIXED, true, true, 16},
 };
 
 // ---------------------------------------------------------------- decoding
@@ -125,6 +133,9 @@ static Result decode(const Target &t, const Variant &v, const std::vector<float>
     fe.agcMode = v.agc;
     fe.firState = v.fir;
     fe.alwaysFeed = v.feed;
+    fe.fixedGain = v.gain;
+    if (v.agc == RXFE_AGC_FIXED)
+        fe.agcGain = v.gain;
     for (size_t b = 0; b + t.block <= audio.size(); b += t.block)
     {
         for (int i = 0; i < t.block; i++)
@@ -406,6 +417,8 @@ int main(int argc, char **argv)
             mv = std::atof(argv[++i]);
         else if (!std::strcmp(argv[i], "--only") && i + 1 < argc)
             only = argv[++i];
+        else if (!std::strcmp(argv[i], "--set") && i + 1 < argc && !std::strcmp(argv[++i], "agc"))
+            VARIANTS = AGC_SET;
         else if (!std::strcmp(argv[i], "-v"))
             verbose = true;
         else

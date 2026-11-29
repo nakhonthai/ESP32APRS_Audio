@@ -147,6 +147,10 @@ void rxFeEndBlock(struct RxFrontEnd *fe, RxFeSink sink)
         fe->cdt = true;
     else
         fe->cdt = false;
+    if (fe->agcMode == RXFE_AGC_FIXED)
+        fe->agcGain = fe->fixedGain > 0 ? fe->fixedGain : 1.0f; // for the next block
+    else if (fe->agcMode == RXFE_AGC_OFF)
+        fe->agcGain = 1.0f;
 
     if (fe->cdt || fe->alwaysFeed)
     {

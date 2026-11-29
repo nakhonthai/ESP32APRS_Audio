@@ -20,6 +20,7 @@ struct RxFrontEnd
     RxFeRawToMv rawToMv;   // used when !inputMv
     // options
     uint8_t agcMode;  // RXFE_AGC_*
+    float fixedGain;  // gain for RXFE_AGC_FIXED
     bool firState;    // decimation FIR keeps its history across blocks
     bool alwaysFeed;  // feed the modem even when the level detector says "no signal"
 
@@ -44,7 +45,13 @@ enum
 {
     RXFE_AGC_OFF = 0,    // gain 1
     RXFE_AGC_LEGACY = 1, // v1.8d AGC (gain up to 10, also climbs during silence)
+    RXFE_AGC_FIXED = 2,  // constant gain (fixedGain)
 };
+
+// Front-end gain for the demodulator (dsp_bench, WA8LMF tracks 1 and 2, classic and S3, 30-300 mV):
+// the modem's integer arithmetic loses resolution on small samples (classic ESP32: +-mV), so a gain
+// is needed; a constant x8 decoded the most frames (9028, v1.8d AGC 9014, no gain 7893).
+#define RXFE_DEFAULT_GAIN 8.0f
 
 // Clears the state and sets the configuration; options keep the v1.8d behaviour.
 // work: blockSize floats, kept by the caller while the front end is used
