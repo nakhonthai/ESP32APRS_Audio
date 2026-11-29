@@ -70,11 +70,39 @@ static void updateAgc(struct RxFrontEnd *fe)
     fe->agcGain = fmaxf(fminf(fe->agcGain, AGC_MAX_GAIN), AGC_MIN_GAIN);
 }
 
-// Anti-alias FIR + decimation, in place. Output i uses inputs i*R .. i*R+7.
+// Anti-alias FIR + decimation, in place.
+// v1.8d: output i uses inputs i*R .. i*R+7 of this block only; the last outputs of every block lose
+// taps (a level step every block). firState: output i uses inputs i*R-7 .. i*R, the ones before
+// the block coming from the previous block.
 static int decimate(struct RxFrontEnd *fe)
 {
     const int R = fe->resampleRatio;
     const int n = fe->blockSize / R;
+    if (fe->firState)
+    {
+        // outputs 0..3 read inputs that the in-place writes reach first: keep a copy of them
+        float head[12];
+        int nh = fe->blockSize < 12 ? fe->blockSize : 12;
+        for (int k = 0; k < nh; k++)
+            head[k] = fe->work[k];
+        float next[RXFE_FIR_TAPS]; // last inputs of this block, for the next one
+        for (int j = 0; j < RXFE_FIR_TAPS; j++)
+            next[j] = fe->work[fe->blockSize - RXFE_FIR_TAPS + j];
+        for (int i = 0; i < n; i++)
+        {
+            float sum = 0;
+            for (int j = 0; j < RXFE_FIR_TAPS; j++)
+            {
+                int k = i * R - j; // input index in this block (negative: previous block)
+                float v = (k < 0) ? fe->firHist[RXFE_FIR_TAPS + k] : (k < nh ? head[k] : fe->work[k]);
+                sum += v * resample_coeffs[j];
+            }
+            fe->work[i] = sum;
+        }
+        for (int j = 0; j < RXFE_FIR_TAPS; j++)
+            fe->firHist[j] = next[j];
+        return n;
+    }
     for (int i = 0; i < n; i++)
     {
         float sum = 0;

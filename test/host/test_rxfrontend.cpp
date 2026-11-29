@@ -260,3 +260,46 @@ TEST(rxfrontend_extremes_saturate)
     CHECK(exMin == -32768);
     CHECK(exWrong == 0);
 }
+
+// Decimation FIR (S3: 28.8 kHz / 3): a steady tone (1234.5 Hz, not locked to the 20 ms block) must come out with a steady amplitude. v1.8d
+// dropped taps at the end of every block, so the last outputs of each block were too small.
+static std::vector<int16_t> firOut;
+static void sinkFir(int16_t s, uint16_t) { firOut.push_back(s); }
+static double envelopeRipple(bool firState)
+{
+    static float work[576];
+    RxFrontEnd fe;
+    rxFeInit(&fe, work, 576, 3, false, false, cali);
+    fe.agcMode = RXFE_AGC_OFF;
+    fe.alwaysFeed = true;
+    fe.firState = firState;
+    firOut.clear();
+    for (int b = 0; b < 60; b++)
+    {
+        for (int i = 0; i < 576; i++)
+        {
+            long n = (long)b * 576 + i;
+            rxFePush(&fe, (int16_t)std::lround(2048 + 1200 * std::sin(2 * M_PI * 1234.5 * n / 28800.0)));
+        }
+        rxFeEndBlock(&fe, sinkFir);
+    }
+    // mean power at each position within the 192-output block, over the last 40 blocks: a dropped
+    // tap shows as a weak position; the tone is not locked to the block, so positions average out
+    double pw[192] = {0}, mean = 0;
+    for (size_t i = 20 * 192; i < firOut.size(); i++)
+        pw[i % 192] += (double)firOut[i] * firOut[i];
+    double mn = 1e300;
+    for (double p : pw)
+    {
+        mean += p / 192;
+        mn = std::min(mn, p);
+    }
+    return mn / mean; // 1.0 = every position as strong as the average
+}
+TEST(rxfrontend_fir_state_no_block_steps)
+{
+    double legacy = envelopeRipple(false), fixed = envelopeRipple(true);
+    std::printf("    weakest block position / mean power: v1.8d %.3f, with FIR state %.3f\n", legacy, fixed);
+    CHECK(legacy < 0.5); // the defect is visible
+    CHECK(fixed > 0.9);  // every position about as strong as the others
+}

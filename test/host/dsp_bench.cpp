@@ -64,11 +64,12 @@ struct Variant
     const char *name;
     uint8_t agc;
     bool fir, feed;
+    float gain; // RXFE_AGC_FIXED gain, RXFE_AGC_HOLD maximum
 };
-static const Variant VARIANTS[] = {
-    {"v18d", RXFE_AGC_LEGACY, false, false}, {"noagc", RXFE_AGC_OFF, false, false},
-    {"fir", RXFE_AGC_LEGACY, true, false},   {"feed", RXFE_AGC_LEGACY, false, true},
-    {"fixed", RXFE_AGC_OFF, true, true},
+static std::vector<Variant> VARIANTS = {
+    {"v18d", RXFE_AGC_LEGACY, false, false, 0}, {"noagc", RXFE_AGC_OFF, false, false, 0},
+    {"fir", RXFE_AGC_LEGACY, true, false, 0},   {"feed", RXFE_AGC_LEGACY, false, true, 0},
+    {"fixed", RXFE_AGC_OFF, true, true, 0},
 };
 
 // ---------------------------------------------------------------- decoding
