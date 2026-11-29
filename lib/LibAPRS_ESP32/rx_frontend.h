@@ -29,7 +29,7 @@ struct RxFrontEnd
     uint8_t avgIdx;
     uint16_t avg;      // DC average (ADC units)
     int offsetMv;      // DC average in mV, from the previous block
-    long mVsum;        // sum of squares for the level, this block
+    int64_t mVsum;     // sum of squares for the level, this block (long is 32-bit on ESP32)
     int mVsumCount;
     int mVrms;         // level of the last block, mV RMS
     uint8_t dcdCnt;    // level detector counter

@@ -52,7 +52,7 @@ void rxFePush(struct RxFrontEnd *fe, int16_t adc)
     if (x % m == 0)
     {
         int mV = toMv(fe, adc) - fe->offsetMv;
-        fe->mVsum += mV * mV;
+        fe->mVsum += (int64_t)mV * mV;
         fe->mVsumCount++;
     }
     fe->work[x] = (float)adcVal / 2048.0f * fe->agcGain;
@@ -100,7 +100,7 @@ void rxFeEndBlock(struct RxFrontEnd *fe, RxFeSink sink)
 
     if (fe->mVsumCount > 0)
     {
-        fe->mVrms = sqrtl(fe->mVsum / fe->mVsumCount);
+        fe->mVrms = (int)sqrtl((long double)(fe->mVsum / fe->mVsumCount));
         fe->mVsum = 0;
         fe->mVsumCount = 0;
         if (fe->mVrms > 10) // >-40dBm
@@ -127,8 +127,10 @@ void rxFeEndBlock(struct RxFrontEnd *fe, RxFeSink sink)
             n = decimate(fe);
         for (int i = 0; i < n; i++)
         {
-            int16_t sample = (int16_t)(fe->work[i] * 2048.0F); // back to ADC units
-            sink(sample, (uint16_t)fe->mVrms);
+            // back to ADC units; float -> int16 out of range is undefined behaviour, so saturate
+            float v = fe->work[i] * 2048.0F;
+            int16_t sample = (v >= 32767.0f) ? 32767 : ((v <= -32768.0f) ? -32768 : (int16_t)v);
+            sink(sample, (uint16_t)(fe->mVrms > 65535 ? 65535 : fe->mVrms));
         }
     }
 }

@@ -254,9 +254,12 @@ static struct DemodState demodState[MODEM_MAX_DEMODULATOR_COUNT];
 static void decode(uint8_t symbol, uint8_t demod, uint16_t mV);
 static int32_t demodulate(int16_t sample, struct DemodState *dem);
 
+// 64-bit accumulator: the 1200 Bd low-pass (sum |coeff| = 189493) overflowed int32 for inputs above
+// ~11300, which the correlator output reaches with loud audio. The result fits int32 for any input
+// this file passes (|input| <= 524160).
 static int32_t filter(struct Filter *filter, int32_t input)
 {
-	int32_t out = 0;
+	int64_t out = 0;
 
 	for (uint8_t i = filter->taps - 1; i > 0; i--)
 		filter->samples[i] = filter->samples[i - 1]; // shift old samples
@@ -264,10 +267,15 @@ static int32_t filter(struct Filter *filter, int32_t input)
 	filter->samples[0] = input; // store new sample
 	for (uint8_t i = 0; i < filter->taps; i++)
 	{
-		out += (int32_t)filter->coeffs[i] * filter->samples[i];
+		out += (int64_t)filter->coeffs[i] * filter->samples[i];
 	}
 	// dsps_dotprod_s16_ae32(filter->coeffs,(int16_t *)filter->samples,)
-	return out >> filter->gainShift;
+	return (int32_t)(out >> filter->gainShift);
+}
+
+static inline int16_t sat16(int32_t v)
+{
+	return (v > 32767) ? 32767 : ((v < -32768) ? -32768 : (int16_t)v);
 }
 
 float ModemGetBaudrate(void)
@@ -452,11 +460,13 @@ static int32_t demodulate(int16_t sample, struct DemodState *dem)
 		dem->valley -= (((int32_t)(AMP_TRACKING_DECAY * (float)32768) * (int32_t)(dem->valley - sample)) >> 15);
 	}
 
+	int32_t corr = sample; // demodulator output (9600 Bd: the sample itself)
 	if (ModemConfig.modem != MODEM_9600)
 	{
 		if (dem->prefilter != PREFILTER_NONE) // filter is used
 		{
-			dem->correlatorSamples[dem->correlatorSamplesIdx++] = filter(&dem->bpf, sample);
+			// the pre/de-emphasis filters have gain (up to 2.65): saturate, do not wrap
+			dem->correlatorSamples[dem->correlatorSamplesIdx++] = sat16(filter(&dem->bpf, sample));
 		}
 		else // no pre/deemphasis
 		{
@@ -465,15 +475,16 @@ static int32_t demodulate(int16_t sample, struct DemodState *dem)
 
 		dem->correlatorSamplesIdx %= N;
 
-		int32_t outLoI = 0, outLoQ = 0, outHiI = 0, outHiQ = 0; // output values after correlating
+		// 64-bit: with N = 32 (300 Bd) a full-scale input reaches 32767 * 4095 * 32 = 4.3e9
+		int64_t outLoI = 0, outLoQ = 0, outHiI = 0, outHiQ = 0; // output values after correlating
 
 		for (uint8_t i = 0; i < N; i++)
 		{
 			int16_t t = dem->correlatorSamples[(dem->correlatorSamplesIdx + i) % N]; // read sample
-			outLoI += t * coeffLoI[i];												 // correlate sample
-			outLoQ += t * coeffLoQ[i];
-			outHiI += t * coeffHiI[i];
-			outHiQ += t * coeffHiQ[i];
+			outLoI += (int32_t)t * coeffLoI[i];										 // correlate sample
+			outLoQ += (int32_t)t * coeffLoQ[i];
+			outHiI += (int32_t)t * coeffHiI[i];
+			outHiQ += (int32_t)t * coeffHiQ[i];
 		}
 
 		outHiI >>= 14;
@@ -481,7 +492,8 @@ static int32_t demodulate(int16_t sample, struct DemodState *dem)
 		outLoI >>= 14;
 		outLoQ >>= 14;
 
-		sample = (abs(outLoI) + abs(outLoQ)) - (abs(outHiI) + abs(outHiQ));
+		// kept in 32 bits: the difference reaches +-524160 (N = 32), it used to wrap in the int16 "sample"
+		corr = (int32_t)((llabs(outLoI) + llabs(outLoQ)) - (llabs(outHiI) + llabs(outHiQ)));
 	}
 
 	// DCD using "PLL"
@@ -500,7 +512,7 @@ static int32_t demodulate(int16_t sample, struct DemodState *dem)
 
 	dem->dcdPll = (int32_t)((uint32_t)(dem->dcdPll) + (uint32_t)(dem->pllStep)); // keep PLL ticking at the frequency equal to baudrate
 
-	if ((sample > 0) != dem->dcdLastSymbol) // tone changed
+	if ((corr > 0) != dem->dcdLastSymbol) // tone changed
 	{
 		// |dcdPll| as unsigned: abs(INT32_MIN) is undefined behaviour and the PLL counter wraps to it
 		uint32_t pllAbs = (dem->dcdPll < 0) ? (0u - (uint32_t)dem->dcdPll) : (uint32_t)dem->dcdPll;
@@ -522,14 +534,14 @@ static int32_t demodulate(int16_t sample, struct DemodState *dem)
 		dem->dcdPll = ((int64_t)dem->dcdPll * (int64_t)dem->dcdTune) >> PLL_TUNE_BITS;
 	}
 
-	dem->dcdLastSymbol = sample > 0; // store last symbol for symbol change detection
+	dem->dcdLastSymbol = corr > 0; // store last symbol for symbol change detection
 
 	if (dem->dcdCounter > dem->dcdThres) // DCD threshold reached
 		dem->dcd = 1;					 // DCD!
 	else								 // below DCD threshold
 		dem->dcd = 0;					 // no DCD
 
-	return filter(&dem->lpf, sample) > 0;
+	return filter(&dem->lpf, corr) > 0;
 }
 
 /**

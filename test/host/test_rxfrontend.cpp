@@ -210,3 +210,53 @@ TEST(rxfrontend_same_as_v18d_s3_28k8) { compare(576, 3, false, false); }        
 TEST(rxfrontend_same_as_v18d_c3_19k2) { compare(384, 2, false, false); }           // 19.2 kHz raw, /2
 TEST(rxfrontend_same_as_v18d_9600_baud) { compare(384, 1, true, false); }          // G3RUH, 38.4 kHz
 
+// Extreme input with the legacy AGC at its maximum gain: samples must saturate at the int16 limits
+// with the right sign, never wrap (float -> int16 out of range is undefined behaviour)
+static int16_t exMin, exMax;
+static long exWrong;
+static int exSign;
+static void sinkEx(int16_t s, uint16_t)
+{
+    if (s < exMin)
+        exMin = s;
+    if (s > exMax)
+        exMax = s;
+    if ((exSign > 0 && s < 0) || (exSign < 0 && s > 0))
+        exWrong++;
+}
+TEST(rxfrontend_extremes_saturate)
+{
+    static float work[576];
+    RxFrontEnd fe;
+    rxFeInit(&fe, work, 576, 1, false, false, cali); // raw counts, no decimation: sign is per sample
+    fe.alwaysFeed = true;
+    fe.agcGain = 10.0f;
+    exMin = 0, exMax = 0, exWrong = 0;
+    // DC average still at 0 (start-up), full-scale raw input: 4095 * 10 / 2048 * 2048 = 40950
+    exSign = 1;
+    for (int i = 0; i < 576; i++)
+        rxFePush(&fe, 4095);
+    rxFeEndBlock(&fe, sinkEx);
+    CHECK(exMax == 32767);
+    CHECK(exWrong == 0);
+    // big negative step against a settled DC average
+    rxFeInit(&fe, work, 576, 1, false, false, cali);
+    fe.alwaysFeed = true;
+    for (int b = 0; b < 3; b++)
+    {
+        for (int i = 0; i < 576; i++)
+            rxFePush(&fe, 4095);
+        rxFeEndBlock(&fe, [](int16_t, uint16_t) {});
+    }
+    fe.agcGain = 10.0f;
+    exSign = -1;
+    exMin = 0;
+    for (int i = 0; i < 100; i++)
+        rxFePush(&fe, 0);
+    fe.fill = 576; // end the block early: only the first 100 samples were pushed
+    for (int i = 100; i < 576; i++)
+        work[i] = work[99];
+    rxFeEndBlock(&fe, sinkEx);
+    CHECK(exMin == -32768);
+    CHECK(exWrong == 0);
+}
