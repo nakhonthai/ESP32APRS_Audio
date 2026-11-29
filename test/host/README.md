@@ -33,6 +33,23 @@ On Linux or macOS with gcc: `make -C test/host` (optionally `T=filter`).
 The output ends with `N tests, N checks, 0 failures`. If a sanitizer finds something, the run
 stops showing the firmware file and line.
 
+## DSP bench (`dsp_bench`)
+
+Decodes a WAV through the real modem and AX.25 code, once with an ideal resampler and once
+through a copy of the firmware RX front end (`AFSK.cpp`: 12-bit ADC at 28.8 kHz with the
+production bias and range, 576-sample blocks, DC average, AGC, level gate, 8-tap decimation
+FIR), plus variants with each front-end stage changed. For every variant it prints the frames
+decoded and which demodulator decoded each one (bitmap of `Ax25GetReceivedFrameBitmap()`).
+
+```sh
+make build/dsp_bench
+./build/dsp_bench 02.wav 300            # WAV, ADC mV for a full-scale sample
+./build/dsp_bench --squelch 250 400 1 0.15   # synthetic: TXDELAY ms, mV, speaker de-emphasis, noise
+```
+
+The front-end copy must be kept in sync with `AFSK.cpp`. It is a model for experiments; a
+change found here goes to the firmware only with its own test.
+
 ## Reference results
 
 <picture>

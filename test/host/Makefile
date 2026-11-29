@@ -50,6 +50,12 @@ $(OUT)/wav_decode: $(MODEM_SRC) $(FIRMWARE_C) $(HARNESS_SRC) $(DEPS)
 	$(CXX) -std=gnu++17 -O2 -DENABLE_FX25 -DWAV_DECODE_MAIN -Ishim -I$(LIB) -I$(FEC) -I. \
 	    $(MODEM_SRC) -x c++ $(FIRMWARE_C) -x none $(HARNESS_SRC) -o $@
 
+# DSP bench: firmware front end copy + per-demodulator counts (see dsp_bench.cpp)
+$(OUT)/dsp_bench: dsp_bench.cpp $(MODEM_SRC) $(FIRMWARE_C) $(HARNESS_SRC) $(DEPS)
+	@mkdir -p $(OUT)
+	$(CXX) -std=gnu++17 -O2 -DENABLE_FX25 -Ishim -I$(LIB) -I$(FEC) -I. \
+	    $(MODEM_SRC) -x c++ $(FIRMWARE_C) -x none $(HARNESS_SRC) dsp_bench.cpp -o $@
+
 clean:
 	rm -rf $(OUT)
 

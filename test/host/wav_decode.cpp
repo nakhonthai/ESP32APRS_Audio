@@ -92,6 +92,12 @@ static std::vector<float> resample(const std::vector<float> &in, double inRate, 
     return out;
 }
 
+// Same resampler for other tools (dsp_bench)
+std::vector<float> hostResample(const std::vector<float> &in, double inRate, double outRate, double cutoffHz)
+{
+    return resample(in, inRate, outRate, cutoffHz);
+}
+
 int hostDecodeWav(const char *path, HostModem modem, bool flat, bool verbose)
 {
     std::vector<float> s;
