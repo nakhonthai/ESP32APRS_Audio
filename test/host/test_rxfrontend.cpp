@@ -303,3 +303,38 @@ TEST(rxfrontend_fir_state_no_block_steps)
     CHECK(legacy < 0.5); // the defect is visible
     CHECK(fixed > 0.9);  // every position about as strong as the others
 }
+
+// Level detector: it needs more than 10 mV RMS for 4 blocks before v1.8d fed the modem at all, so
+// a quieter packet was never demodulated. With alwaysFeed the modem gets every block.
+#include "modem.h"
+#include "modem_harness.h"
+static int weakDecoded(bool alwaysFeed, double mVpeak)
+{
+    hostModemSetup(HOST_MODEM_1200, 2, false);
+    std::vector<uint8_t> dac = hostTransmit({"N0CALL-9>APE32A,WIDE1-1:>level detector test"});
+    static float work[384];
+    RxFrontEnd fe;
+    rxFeInit(&fe, work, 384, 1, true, false, nullptr); // classic ESP32: 9600 Hz, mV samples
+    fe.alwaysFeed = alwaysFeed;
+    std::vector<int16_t> mv(9600, 500); // 1 s of closed squelch (bias only)
+    for (size_t i = 0; i + 4 <= dac.size(); i += 4)
+    {
+        double x = ((dac[i] + dac[i + 1] + dac[i + 2] + dac[i + 3]) / 4.0 - 127.5) / 128.0;
+        mv.push_back((int16_t)std::lround(500 + x * mVpeak));
+    }
+    mv.insert(mv.end(), 9600, 500);
+    for (size_t b = 0; b + 384 <= mv.size(); b += 384)
+    {
+        for (int i = 0; i < 384; i++)
+            rxFePush(&fe, mv[b + i]);
+        rxFeEndBlock(&fe, [](int16_t s, uint16_t m) { MODEM_DECODE(s, m); });
+    }
+    return (int)hostReadFrames().size();
+}
+TEST(rxfrontend_always_feed_weak_signal)
+{
+    CHECK_EQ_INT(weakDecoded(false, 10), 0); // v1.8d: below the level detector, lost
+    CHECK_EQ_INT(weakDecoded(true, 10), 1);
+    CHECK_EQ_INT(weakDecoded(false, 300), 1); // loud: both
+    CHECK_EQ_INT(weakDecoded(true, 300), 1);
+}

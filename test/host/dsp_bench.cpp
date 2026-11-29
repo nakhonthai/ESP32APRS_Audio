@@ -77,6 +77,7 @@ struct Result
 {
     int frames = 0, expected = 0, dup = 0, falsePos = 0;
     int byDemod[4] = {0, 0, 0, 0}; // [bitmap] 1 = demod 0 only, 2 = demod 1 only, 3 = both
+    long blocks = 0, dcdBlocks = 0; // blocks ending with the modem DCD on (channel busy for TX)
     std::set<std::string> ids;
 };
 
@@ -129,6 +130,8 @@ static Result decode(const Target &t, const Variant &v, const std::vector<float>
         for (int i = 0; i < t.block; i++)
             rxFePush(&fe, adcSample(t, audio[b + i], mVpeak));
         rxFeEndBlock(&fe, sink);
+        r.blocks++;
+        r.dcdBlocks += ModemDcdState() ? 1 : 0;
         drain(r, sent, verbose, b / t.rate);
     }
     drain(r, sent, verbose, audio.size() / t.rate);
@@ -230,13 +233,13 @@ static std::vector<float> generate(const Gen &g, std::set<std::string> &sent, un
 // ---------------------------------------------------------------- reports
 static void header()
 {
-    std::printf("%-27s %-6s %5s %5s %4s %5s  %s\n", "scenario", "var", "ok", "of", "dup", "false",
+    std::printf("%-27s %-6s %5s %5s %4s %5s %5s  %s\n", "scenario", "var", "ok", "of", "dup", "false", "dcd%",
                 "demod d0 only / d1 only / both");
 }
 static void row(const std::string &sc, const Variant &v, const Result &r, int of)
 {
-    std::printf("%-27s %-6s %5d %5d %4d %5d  %d / %d / %d\n", sc.c_str(), v.name, r.expected, of, r.dup, r.falsePos,
-                r.byDemod[1], r.byDemod[2], r.byDemod[3]);
+    std::printf("%-27s %-6s %5d %5d %4d %5d %5.1f  %d / %d / %d\n", sc.c_str(), v.name, r.expected, of, r.dup,
+                r.falsePos, r.blocks ? 100.0 * r.dcdBlocks / r.blocks : 0.0, r.byDemod[1], r.byDemod[2], r.byDemod[3]);
     std::fflush(stdout);
 }
 
@@ -346,6 +349,11 @@ static void matrix(const Target &t, const char *only)
         std::set<std::string> none;
         for (auto &v : VARIANTS)
             row("noise only 10 min", v, decode(t, v, a, 300, &none), 0);
+        // closed squelch: ADC noise only (about 1 mV)
+        for (auto &x : a)
+            x = (float)(0.003 * nd(rng));
+        for (auto &v : VARIANTS)
+            row("silence only 10 min", v, decode(t, v, a, 300, &none), 0);
     }
 }
 

@@ -970,6 +970,7 @@ void afskSetModem(uint8_t val, bool bpf, uint16_t timeSlot, uint16_t preamble, u
   rxFeInit(&rxFe, audio_buffer, BLOCK_SIZE, RESAMPLE_RATIO, false, ModemConfig.modem == MODEM_9600, rxRawToMv);
 #endif
   rxFe.firState = true; // decimation FIR keeps its history across blocks (S3/C3/C6)
+  rxFe.alwaysFeed = true; // demodulate every block: the level detector missed signals under 10 mV RMS
   log_d("Modem: %d, SampleRate: %d, BlockSize: %d", ModemConfig.modem, SAMPLERATE, BLOCK_SIZE);
   ModemConfig.usePWM = 1;
   ModemInit();
