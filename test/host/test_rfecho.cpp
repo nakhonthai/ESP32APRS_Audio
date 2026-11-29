@@ -25,20 +25,20 @@ static void hop(AX25Msg &m, const char *call, uint8_t ssid, bool repeated)
 
 TEST(rfecho_digi_with_call)
 {
-    // LU4YYY-10>APE32A,LU8EB-2*,WIDE2*  (seen on 2026-11-10)
+    // LU4YYY-10>APE32A,N0CALL-2*,WIDE2*
     AX25Msg m = msg("LU4YYY", 10);
-    hop(m, "LU8EB", 2, true);
+    hop(m, "N0CALL", 2, true);
     hop(m, "WIDE2", 0, true);
     char by[12];
     CHECK_EQ_INT(rfEchoBy(&m, OWN, 1, by, sizeof(by)), 1);
-    CHECK(strcmp(by, "LU8EB-2") == 0);
+    CHECK(strcmp(by, "N0CALL-2") == 0);
 }
 
 TEST(rfecho_last_digi_is_the_one_heard)
 {
-    // Two hops: LU5VQV-1 repeated after LU8EB-2, we heard LU5VQV-1
+    // Two hops: LU5VQV-1 repeated after N0CALL-2, we heard LU5VQV-1
     AX25Msg m = msg("LU4YYY", 10);
-    hop(m, "LU8EB", 2, true);
+    hop(m, "N0CALL", 2, true);
     hop(m, "LU5VQV", 1, true);
     hop(m, "WIDE2", 0, true);
     char by[12];
@@ -65,10 +65,10 @@ TEST(rfecho_not_repeated_or_not_ours)
     CHECK_EQ_INT(rfEchoBy(&m, OWN, 1, by, sizeof(by)), -1);
     // Same call, other SSID: another station
     AX25Msg o = msg("LU4YYY", 9);
-    hop(o, "LU8EB", 2, true);
+    hop(o, "N0CALL", 2, true);
     CHECK_EQ_INT(rfEchoBy(&o, OWN, 1, by, sizeof(by)), -1);
     // Someone else's packet
-    AX25Msg x = msg("LU8EB", 2);
+    AX25Msg x = msg("N0CALL", 2);
     hop(x, "LU5VQV", 1, true);
     CHECK_EQ_INT(rfEchoBy(&x, OWN, 1, by, sizeof(by)), -1);
 }
@@ -85,6 +85,6 @@ TEST(rfecho_own_digi_call_skipped)
     // SSID 0 is written without "-0"
     AX25Msg z = msg("LU4YYY", 0);
     const char *own0[] = {"LU4YYY"};
-    hop(z, "LU8EB", 2, true);
+    hop(z, "N0CALL", 2, true);
     CHECK_EQ_INT(rfEchoBy(&z, own0, 1, by, sizeof(by)), 1);
 }
