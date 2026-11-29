@@ -23,7 +23,7 @@ CXXFLAGS := -std=gnu++17 -g -O1 -fno-omit-frame-pointer -fsanitize=address,undef
             -Ishim -I$(LIB) -I$(FEC) -I$(ROOT)/include -I$(dir $(AJSON_HDR)) -I.
 LDFLAGS  := -fsanitize=address,undefined
 
-MODEM_SRC    := $(LIB)/AX25.cpp $(LIB)/modem.cpp $(LIB)/fx25.cpp $(FEC)/rs.cpp $(FEC)/gf.cpp
+MODEM_SRC    := $(LIB)/AX25.cpp $(LIB)/modem.cpp $(LIB)/rx_frontend.cpp $(LIB)/fx25.cpp $(FEC)/rs.cpp $(FEC)/gf.cpp
 FIRMWARE_SRC := $(MODEM_SRC) $(ROOT)/src/config.cpp $(ROOT)/src/digirepeater.cpp
 FIRMWARE_C   := $(LIB)/CRC-CCIT.c
 HARNESS_SRC  := host_stubs.cpp modem_harness.cpp wav_decode.cpp

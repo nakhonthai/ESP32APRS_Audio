@@ -35,20 +35,22 @@ stops showing the firmware file and line.
 
 ## DSP bench (`dsp_bench`)
 
-Decodes a WAV through the real modem and AX.25 code, once with an ideal resampler and once
-through a copy of the firmware RX front end (`AFSK.cpp`: 12-bit ADC at 28.8 kHz with the
-production bias and range, 576-sample blocks, DC average, AGC, level gate, 8-tap decimation
-FIR), plus variants with each front-end stage changed. For every variant it prints the frames
-decoded and which demodulator decoded each one (bitmap of `Ax25GetReceivedFrameBitmap()`).
+Runs the firmware's RX front end (`rx_frontend.cpp`, the same file the ESP32 builds), modem and
+AX.25 code on audio, with a model of the ADC (0 dB attenuation, 0..950 mV, bias 500 mV) for the
+classic ESP32 (9600 Hz, mV samples) or the S3 (28.8 kHz raw, /3). It compares front-end variants
+and prints, for each frame, which demodulator decoded it (`Ax25GetReceivedFrameBitmap()`).
 
 ```sh
 make build/dsp_bench
-./build/dsp_bench 02.wav 300            # WAV, ADC mV for a full-scale sample
-./build/dsp_bench --squelch 250 400 1 0.15   # synthetic: TXDELAY ms, mV, speaker de-emphasis, noise
+./build/dsp_bench wav 02.wav --target classic --mv 300   # WAV; mV peak of a full-scale sample
+./build/dsp_bench matrix --target s3                      # synthetic scenarios, checked frame by frame
+BENCH_MISSING=1 ./build/dsp_bench matrix --only twist      # also list the packets that were lost
 ```
 
-The front-end copy must be kept in sync with `AFSK.cpp`. It is a model for experiments; a
-change found here goes to the firmware only with its own test.
+`matrix` uses the firmware's own modulator: levels from 10 mV to ADC clipping, long silence before
+packets, level steps, noise, open squelch, tone imbalance, flat and speaker audio, block positions,
+FX.25, and 10 minutes of noise for false frames. Every frame has a unique text, so the report counts
+expected, duplicate and false frames.
 
 ## Reference results
 

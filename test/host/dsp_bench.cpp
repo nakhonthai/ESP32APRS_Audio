@@ -1,30 +1,27 @@
-// DSP bench: decodes a WAV through the firmware's real modem + AX.25 code, with or without a
-// copy of the firmware's RX front end (AFSK.cpp, AFSK_Poll RX branch, classic ESP32, 1200 Bd),
-// and counts frames per variant and per demodulator.
+// DSP bench: the firmware's RX front end (rx_frontend.cpp), modem and AX.25 code on the PC.
 //
-//   dsp_bench <file.wav> [mVpeak] [-v]
-//   dsp_bench --squelch <txdelay_ms> [mVpeak] [deemph] [noise] [-v]
-//       100 packets from the firmware modulator, each after 0.5 s of silence (closed squelch).
-//       deemph=1: one-pole 300 Hz low-pass (speaker audio, space/mark ~ -5 dB);
-//       noise: white noise std as a fraction of full scale, during the packets only
+//   dsp_bench wav <file.wav> [--target classic|s3] [--mv N] [-v]
+//   dsp_bench matrix [--target classic|s3] [--only NAME]
 //
-// mVpeak: ADC input in mV for a full-scale WAV sample (default 300). The ADC model is the
-// production setup: 0 dB attenuation (about 0..950 mV), bias 600 mV, 12 bits.
+// --target classic : ESP32 with ADC_SAMPLE: 9600 Hz, analogReadMilliVolts (mV), 384-sample blocks
+// --target s3      : ESP32-S3 ADC continuous: 28.8 kHz raw 12-bit, 576-sample blocks, /3 decimation
+// ADC model (both): 0 dB attenuation, 0..950 mV, bias 500 mV. --mv: mV peak for a full-scale
+// WAV sample (default 300).
 //
-// Variants:
-//   ideal      : no front end: ideal low-pass resample to 9600 Hz, x2048 (what wav_decode does)
-//   fw         : copy of the firmware front end: ADC 28.8 kHz, 576-sample blocks, 125-sample
-//                DC average, AGC, level gate (dcd_cnt), 8-tap FIR decimation by 3 per block
-//   fw-nogate  : fw, modem fed even when the level gate is closed
-//   fw-noagc   : fw, AGC gain fixed at 1
-//   fw-fir     : fw, decimation FIR keeps its state across blocks
-//   fw-fixed   : fw with all three changes
+// Front-end variants (rx_frontend options):
+//   v18d   : v1.8d (legacy AGC, level gate, FIR without state)
+//   noagc  : AGC off
+//   fir    : FIR keeps its state across blocks
+//   feed   : modem fed even when the level detector says "no signal"
+//   fixed  : noagc + fir + feed
 //
-// Keep the front-end copy in sync with AFSK.cpp; it is a model for experiments, not the code
-// that runs on the ESP32.
+// matrix: synthetic packets from the firmware's own modulator, each with a unique text, so every
+// decoded frame is checked: expected, duplicate (same frame twice) or false (not sent).
 #include <Arduino.h>
 #include <cmath>
+#include <complex>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <random>
@@ -34,293 +31,382 @@
 #include "AX25.h"
 #include "modem.h"
 #include "modem_harness.h"
+#include "rx_frontend.h"
 #include "wav_decode.h"
 
 std::vector<float> hostResample(const std::vector<float> &in, double inRate, double outRate, double cutoffHz);
 
+// ---------------------------------------------------------------- hardware model
+struct Target
+{
+    const char *name;
+    double rate;
+    uint16_t block;
+    uint8_t ratio;
+    bool mvInput;
+};
+static const Target CLASSIC = {"classic", 9600, 384, 1, true};
+static const Target S3 = {"s3", 28800, 576, 3, false};
+
+static int caliS3(int raw) { return (int)std::lround(raw * 950.0 / 4095.0); }
+static int16_t adcSample(const Target &t, double x, double mVpeak)
+{
+    double mV = 500.0 + x * mVpeak;
+    if (mV < 0)
+        mV = 0;
+    if (mV > 950)
+        mV = 950;
+    return t.mvInput ? (int16_t)std::lround(mV) : (int16_t)std::lround(mV * 4095.0 / 950.0);
+}
+
+struct Variant
+{
+    const char *name;
+    uint8_t agc;
+    bool fir, feed;
+};
+static const Variant VARIANTS[] = {
+    {"v18d", RXFE_AGC_LEGACY, false, false}, {"noagc", RXFE_AGC_OFF, false, false},
+    {"fir", RXFE_AGC_LEGACY, true, false},   {"feed", RXFE_AGC_LEGACY, false, true},
+    {"fixed", RXFE_AGC_OFF, true, true},
+};
+
+// ---------------------------------------------------------------- decoding
 struct Result
 {
-    std::string name;
-    int frames = 0;
-    std::map<int, int> byDemod; // bitmap of demodulators that decoded the frame -> count
-    std::set<std::string> ids;  // "tnc2" (dedup key across variants)
+    int frames = 0, expected = 0, dup = 0, falsePos = 0;
+    int byDemod[4] = {0, 0, 0, 0}; // [bitmap] 1 = demod 0 only, 2 = demod 1 only, 3 = both
+    std::set<std::string> ids;
 };
 
-// ---- copy of the firmware RX front end (AFSK.cpp) ----
-struct FrontEnd
+static Result *cur;
+static void sink(int16_t s, uint16_t mv)
 {
-    bool gate = true, agc = true, firState = false;
-    double mVpeak = 300;
-
-    static const int SR = 28800, BLOCK = 576, RR = 3, AVGN = 125, TAPS = 8;
-    uint16_t avg_buf[AVGN] = {0};
-    int avg_sum = 0;
-    uint8_t avg_idx = 0;
-    uint16_t avg = 0;
-    int offset = 0;
-    uint8_t dcd_cnt = 0;
-    float agc_gain = 1.0f;
-    int mVrms = 0;
-    float audio[BLOCK];
-    float hist[TAPS] = {0}; // fw-fir: last inputs of the previous block
-    const float coeffs[TAPS] = {0.003560, 0.038084, 0.161032, 0.297324, 0.297324, 0.161032, 0.038084, 0.003560};
-
-    static uint16_t toAdc(float x, double mVpeak)
+    MODEM_DECODE(s, mv);
+    uint8_t bm = Ax25GetReceivedFrameBitmap();
+    if (bm)
     {
-        double mV = 600.0 + x * mVpeak; // bias 600 mV
-        if (mV < 0)
-            mV = 0;
-        if (mV > 950)
-            mV = 950; // 0 dB attenuation full scale
-        return (uint16_t)std::lround(mV * 4095.0 / 950.0);
+        cur->byDemod[bm & 3]++;
+        Ax25ClearReceivedFrameBitmap();
     }
-    static int toMv(int raw) { return (int)std::lround(raw * 950.0 / 4095.0); } // adc_cali_raw_to_voltage
+}
 
-    void updateAgc()
-    {
-        float sum_sq = 0;
-        for (int i = 0; i < BLOCK; i++)
-            sum_sq += audio[i] * audio[i];
-        float rms = sqrtf(sum_sq / BLOCK);
-        float error = 0.2f / (rms + 1e-6f);
-        float rate = (error < 1.0f) ? 0.001f : 0.02f;
-        agc_gain = agc_gain * (1.0f - rate) + (agc_gain * error) * rate;
-        agc_gain = fmaxf(fminf(agc_gain, 10.0f), 0.1f);
-    }
-
-    // resample_audio(): FIR + decimate in place; the firmware truncates at the block end
-    int decimate(float *out)
-    {
-        int n = 0;
-        if (!firState)
-        {
-            for (int i = 0; i < BLOCK / RR; i++)
-            {
-                float sum = 0;
-                for (int j = 0; j < TAPS; j++)
-                {
-                    int index = i * RR + j;
-                    if (index < BLOCK)
-                        sum += audio[index] * coeffs[j];
-                }
-                out[n++] = sum;
-            }
-            return n;
-        }
-        // same filter and phase, but the window continues into the next block
-        static float ext[TAPS + BLOCK];
-        std::memcpy(ext, hist, sizeof(hist));
-        std::memcpy(ext + TAPS, audio, sizeof(audio));
-        // output i uses inputs i*RR .. i*RR+7 of the stream; shift by TAPS so the last outputs
-        // of the previous block (which needed this block) come out now
-        for (int i = 0; i < BLOCK / RR; i++)
-        {
-            float sum = 0;
-            for (int j = 0; j < TAPS; j++)
-                sum += ext[i * RR + j] * coeffs[j];
-            out[n++] = sum;
-        }
-        std::memcpy(hist, audio + BLOCK - TAPS, sizeof(hist));
-        return n;
-    }
-
-    template <typename F> void block(const uint16_t *adc, F feed)
-    {
-        long mVsum = 0;
-        int mVsumCount = 0;
-        for (int x = 0; x < BLOCK; x++)
-        {
-            avg_sum += adc[x] - avg_buf[avg_idx];
-            avg_buf[avg_idx++] = adc[x];
-            if (avg_idx >= AVGN)
-                avg_idx -= AVGN;
-            avg = avg_sum / AVGN;
-            int adcVal = (int)adc[x] - (int)avg;
-            if (x % 4 == 0)
-            {
-                int mV = toMv(adc[x]) - offset;
-                mVsum += mV * mV;
-                mVsumCount++;
-            }
-            audio[x] = (float)adcVal / 2048.0f * agc_gain;
-        }
-        if (agc)
-            updateAgc();
-        offset = toMv(avg);
-        if (mVsumCount > 0)
-        {
-            mVrms = sqrtl(mVsum / mVsumCount);
-            if (mVrms > 10)
-            {
-                if (dcd_cnt < 100)
-                    dcd_cnt++;
-            }
-            else if (mVrms < 5)
-            {
-                if (dcd_cnt > 0)
-                    dcd_cnt--;
-            }
-        }
-        if (dcd_cnt > 3 || !gate)
-        {
-            float out[BLOCK / RR];
-            int n = decimate(out);
-            for (int i = 0; i < n; i++)
-                feed((int16_t)(out[i] * 2048.0F), mVrms);
-        }
-    }
-};
-
-static void collect(Result &r, double t, bool verbose, int bitmap)
+static void drain(Result &r, const std::set<std::string> *sent, bool verbose, double t)
 {
     for (auto &p : hostReadFrames())
     {
+        std::string id = hostTnc2(p);
         r.frames++;
-        r.ids.insert(hostTnc2(p));
+        if (sent && !sent->count(id))
+            r.falsePos++;
+        else if (r.ids.count(id))
+            r.dup++;
+        else if (sent)
+            r.expected++;
+        r.ids.insert(id);
         if (verbose)
-            std::printf("  %-9s %8.2f %s\n", r.name.c_str(), t, hostTnc2(p).c_str());
+            std::printf("  %8.2f %s\n", t, id.c_str());
     }
-    (void)bitmap;
 }
 
-static Result run(const std::string &name, const std::vector<float> &wav, uint32_t rate, int kind, const FrontEnd &proto,
-                  bool verbose, bool deemph = false)
+// audio: samples at the target rate, x in [-1, 1] = +-mVpeak
+static Result decode(const Target &t, const Variant &v, const std::vector<float> &audio, double mVpeak,
+                     const std::set<std::string> *sent, bool verbose = false)
 {
     Result r;
-    r.name = name;
-    // production: FX.25 RX+TX, audioLPF off -> pre-emphasis + flat demodulators.
-    // deemph: "flat audio input" pair (de-emphasis + flat); needs FX.25 off, see ModemInit()
-    hostModemSetup(HOST_MODEM_1200, deemph ? 0 : 2, deemph);
-    auto feed = [&](int16_t s, int mV) {
-        MODEM_DECODE(s, (uint16_t)mV);
-        uint8_t bm = Ax25GetReceivedFrameBitmap();
-        if (bm)
-        {
-            r.byDemod[bm]++;
-            Ax25ClearReceivedFrameBitmap();
-        }
-    };
-    if (kind == 0)
+    cur = &r;
+    // production pair: FX.25 RX+TX, audioLPF off -> pre-emphasis + flat demodulators
+    hostModemSetup(HOST_MODEM_1200, 2, false);
+    static float work[576];
+    RxFrontEnd fe;
+    rxFeInit(&fe, work, t.block, t.ratio, t.mvInput, false, t.mvInput ? nullptr : caliS3);
+    fe.agcMode = v.agc;
+    fe.firState = v.fir;
+    fe.alwaysFeed = v.feed;
+    for (size_t b = 0; b + t.block <= audio.size(); b += t.block)
     {
-        std::vector<float> s = hostResample(wav, rate, 9600.0, 4000.0);
-        for (size_t i = 0; i < s.size(); i++)
-        {
-            feed((int16_t)std::lround(s[i] * 2048.0f), 100);
-            if ((i & 1023) == 0)
-                collect(r, i / 9600.0, verbose, 0);
-        }
+        for (int i = 0; i < t.block; i++)
+            rxFePush(&fe, adcSample(t, audio[b + i], mVpeak));
+        rxFeEndBlock(&fe, sink);
+        drain(r, sent, verbose, b / t.rate);
     }
-    else
-    {
-        FrontEnd fe = proto;
-        std::vector<float> s = hostResample(wav, rate, FrontEnd::SR, 12000.0); // ADC anti-alias (radio + RC)
-        std::vector<uint16_t> adc(FrontEnd::BLOCK);
-        for (size_t b = 0; b + FrontEnd::BLOCK <= s.size(); b += FrontEnd::BLOCK)
-        {
-            for (int i = 0; i < FrontEnd::BLOCK; i++)
-                adc[i] = FrontEnd::toAdc(s[b + i], fe.mVpeak);
-            fe.block(adc.data(), feed);
-            collect(r, b / (double)FrontEnd::SR, verbose, 0);
-        }
-    }
-    collect(r, wav.size() / (double)rate, verbose, 0);
+    drain(r, sent, verbose, audio.size() / t.rate);
     return r;
+}
+
+// ---------------------------------------------------------------- synthetic signals (38.4 kHz)
+struct Gen
+{
+    int packets = 100;
+    int txdelayMs = 250;
+    double gapS = 0.5;                  // silence before each packet (closed squelch)
+    bool speaker = true;                // receiver de-emphasis (one pole, 300 Hz)
+    double twistDb = 0;                 // extra space/mark level, dB (after the de-emphasis)
+    double noise = 0.05;                // white noise std, fraction of full scale, during packets
+    double noiseGap = 0;                // noise during the gaps (open squelch)
+    bool fx25 = false;
+    int offset = 0;                     // extra samples of silence at the start (block position)
+    std::vector<double> levels = {1.0}; // per-packet relative level (signal and noise), cycled
+};
+
+// one-pole low-pass or one-zero boost giving 'db' at 2200 Hz relative to 1200 Hz, unity at 1200 Hz
+struct Tilt
+{
+    bool boost = false;
+    double k = 0, a = 0, g = 1, y = 0, xp = 0;
+    static double resp(bool boost, double p, double f)
+    {
+        std::complex<double> z = std::exp(std::complex<double>(0, -2 * M_PI * f / 38400.0));
+        return boost ? std::abs(1.0 + p * (1.0 - z)) : std::abs((1 - p) / (1.0 - p * z));
+    }
+    void setup(double db)
+    {
+        if (std::fabs(db) < 1e-9)
+            return;
+        boost = db > 0;
+        double want = std::pow(10, db / 20), lo = 0, hi = boost ? 50 : 0.9999;
+        for (int i = 0; i < 100; i++)
+        {
+            double m = (lo + hi) / 2, r = resp(boost, m, 2200) / resp(boost, m, 1200);
+            if ((boost && r < want) || (!boost && r > want))
+                lo = m;
+            else
+                hi = m;
+        }
+        (boost ? k : a) = (lo + hi) / 2;
+        g = 1.0 / resp(boost, boost ? k : a, 1200);
+    }
+    double run(double x)
+    {
+        if (k == 0 && a == 0)
+            return x;
+        double o = boost ? x + k * (x - xp) : (y = a * y + (1 - a) * x);
+        xp = x;
+        return o * g;
+    }
+};
+
+static std::vector<float> generate(const Gen &g, std::set<std::string> &sent, unsigned seed)
+{
+    std::mt19937 rng(seed);
+    std::normal_distribution<double> nd(0, 1);
+    std::uniform_int_distribution<int> pad(0, 120);
+    hostModemSetup(HOST_MODEM_1200, g.fx25 ? 2 : 0, false);
+    Ax25TxDelay(g.txdelayMs);
+    std::vector<float> out(g.offset, 0.0f);
+    const double a = std::exp(-2 * M_PI * 300.0 / 38400.0);
+    double de = 0;
+    Tilt tilt;
+    tilt.setup(g.twistDb);
+    static const char *fill = "0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz"
+                              "0123456789abcdefghijklmnopqrstuvwxyz0123456789";
+    for (int i = 0; i < g.packets; i++)
+    {
+        for (int k = 0; k < (int)(g.gapS * 38400); k++)
+            out.push_back((float)(g.noiseGap * nd(rng)));
+        char pkt[200];
+        std::snprintf(pkt, sizeof(pkt), "N0CALL-9>APE32A,WIDE1-1:>bench %04d %.*s", i, pad(rng), fill);
+        std::string s = pkt;
+        sent.insert(s);
+        double lvl = g.levels[i % g.levels.size()];
+        for (uint8_t v : hostTransmit({s}))
+        {
+            double x = (v - 127.5) / 128.0;
+            if (g.speaker)
+            {
+                de = a * de + (1 - a) * x;
+                x = de * 4.0; // about full scale at 1200 Hz again
+            }
+            x = (tilt.run(x) + g.noise * nd(rng)) * lvl; // same SNR at every level
+            out.push_back((float)x);
+        }
+    }
+    for (int k = 0; k < 38400; k++)
+        out.push_back((float)(g.noiseGap * nd(rng)));
+    return out;
+}
+
+// ---------------------------------------------------------------- reports
+static void header()
+{
+    std::printf("%-27s %-6s %5s %5s %4s %5s  %s\n", "scenario", "var", "ok", "of", "dup", "false",
+                "demod d0 only / d1 only / both");
+}
+static void row(const std::string &sc, const Variant &v, const Result &r, int of)
+{
+    std::printf("%-27s %-6s %5d %5d %4d %5d  %d / %d / %d\n", sc.c_str(), v.name, r.expected, of, r.dup, r.falsePos,
+                r.byDemod[1], r.byDemod[2], r.byDemod[3]);
+    std::fflush(stdout);
+}
+
+static void runScenario(const Target &t, const std::string &name, const Gen &g, double mVpeak, const char *only)
+{
+    if (only && name.find(only) == std::string::npos)
+        return;
+    std::set<std::string> sent;
+    std::vector<float> a38 = generate(g, sent, 11);
+    std::vector<float> a = hostResample(a38, 38400.0, t.rate, t.rate == 9600 ? 4000.0 : 12000.0);
+    for (auto &v : VARIANTS)
+    {
+        Result r = decode(t, v, a, mVpeak, &sent);
+        row(name, v, r, (int)sent.size());
+        if (getenv("BENCH_MISSING")) // which packets were lost (number = position in the sequence)
+        {
+            std::printf("    missing:");
+            for (auto &id : sent)
+                if (!r.ids.count(id))
+                    std::printf(" %s", id.substr(id.find("bench ") + 6, 4).c_str());
+            std::printf("\n");
+        }
+    }
+}
+
+static void matrix(const Target &t, const char *only)
+{
+    std::printf("target=%s (%g Hz, block %u, /%u)  d0 = pre-emphasis demodulator, d1 = flat\n", t.name, t.rate,
+                t.block, t.ratio);
+    header();
+    Gen base;
+    // amplitude; the ADC clips above ~450 mV peak (bias 500 mV, range 0..950 mV)
+    for (double mv : {10.0, 30.0, 100.0, 300.0, 450.0, 700.0, 1000.0})
+        runScenario(t, "level " + std::to_string((int)mv) + " mV", base, mv, only);
+    // long silence before each packet
+    {
+        Gen g = base;
+        g.packets = 30;
+        g.gapS = 10;
+        runScenario(t, "silence 10 s, 300 mV", g, 300, only);
+        runScenario(t, "silence 10 s, 450 mV", g, 450, only);
+    }
+    // abrupt level changes, packet to packet, almost no gap
+    {
+        Gen g = base;
+        g.gapS = 0.02;
+        g.levels = {0.07, 1.0};
+        runScenario(t, "levels 30/450 mV, no gap", g, 450, only);
+        g.levels = {1.0, 0.2, 0.05};
+        runScenario(t, "levels 450/90/22 mV", g, 450, only);
+    }
+    // noise (SNR)
+    for (double n : {0.1, 0.2, 0.3, 0.4})
+    {
+        Gen g = base;
+        g.noise = n;
+        char nm[40];
+        std::snprintf(nm, sizeof(nm), "noise %.1f, 300 mV", n);
+        runScenario(t, nm, g, 300, only);
+    }
+    // open squelch: noise between packets too
+    {
+        Gen g = base;
+        g.noise = 0.2;
+        g.noiseGap = 0.3;
+        runScenario(t, "open squelch, noise 0.3", g, 300, only);
+    }
+    // tone imbalance (on top of the speaker de-emphasis), and flat audio
+    for (double tw : {-9.0, -6.0, -3.0, 3.0, 6.0, 9.0})
+    {
+        Gen g = base;
+        g.noise = 0.15;
+        g.twistDb = tw;
+        char nm[40];
+        std::snprintf(nm, sizeof(nm), "twist %+.0f dB, noise 0.15", tw);
+        runScenario(t, nm, g, 300, only);
+    }
+    {
+        Gen g = base;
+        g.speaker = false;
+        g.noise = 0.15;
+        runScenario(t, "flat audio, noise 0.15", g, 300, only);
+    }
+    // block position: shift the whole signal by part of a block
+    for (int off : {0, 97, 191, 283})
+    {
+        Gen g = base;
+        g.offset = off * 4; // 38.4 kHz samples
+        g.noise = 0.2;
+        runScenario(t, "offset " + std::to_string(off) + ", noise 0.2", g, 300, only);
+    }
+    // FX.25
+    {
+        Gen g = base;
+        g.fx25 = true;
+        g.noise = 0.3;
+        runScenario(t, "FX.25, noise 0.3", g, 300, only);
+    }
+    // false positives: 10 minutes of noise only (open squelch)
+    if (!only || std::string("noise only").find(only) != std::string::npos)
+    {
+        std::mt19937 rng(5);
+        std::normal_distribution<double> nd(0, 1);
+        std::vector<float> a((size_t)(600 * t.rate));
+        for (auto &x : a)
+            x = (float)(0.3 * nd(rng));
+        std::set<std::string> none;
+        for (auto &v : VARIANTS)
+            row("noise only 10 min", v, decode(t, v, a, 300, &none), 0);
+    }
+}
+
+static void wav(const Target &t, const char *path, double mVpeak, bool verbose)
+{
+    std::vector<float> w;
+    uint32_t rate = 0;
+    if (!hostReadWav(path, w, rate))
+    {
+        std::printf("cannot read %s\n", path);
+        return;
+    }
+    std::vector<float> a = hostResample(w, rate, t.rate, t.rate == 9600 ? 4000.0 : 12000.0);
+    std::printf("file=%s target=%s mVpeak=%.0f\n", path, t.name, mVpeak);
+    std::printf("%-6s %6s %6s  %s\n", "var", "frames", "unique", "demod d0 only / d1 only / both");
+    std::set<std::string> base;
+    for (auto &v : VARIANTS)
+    {
+        Result r = decode(t, v, a, mVpeak, nullptr, verbose);
+        if (base.empty())
+            base = r.ids;
+        int gain = 0, loss = 0;
+        for (auto &id : r.ids)
+            gain += !base.count(id);
+        for (auto &id : base)
+            loss += !r.ids.count(id);
+        std::printf("%-6s %6d %6zu  %d / %d / %d   vs v18d +%d -%d\n", v.name, r.frames, r.ids.size(), r.byDemod[1],
+                    r.byDemod[2], r.byDemod[3], gain, loss);
+        std::fflush(stdout);
+    }
 }
 
 int main(int argc, char **argv)
 {
     if (argc < 2)
     {
-        std::printf("usage: dsp_bench <file.wav> [mVpeak] [-v]\n");
+        std::printf("usage: dsp_bench wav <file.wav> [--target classic|s3] [--mv N] [-v]\n"
+                    "       dsp_bench matrix [--target classic|s3] [--only NAME]\n");
         return 2;
     }
-    double mVpeak = 300;
+    Target t = CLASSIC;
+    double mv = 300;
     bool verbose = false;
+    const char *only = nullptr, *file = nullptr;
     for (int i = 2; i < argc; i++)
     {
-        if (!std::strcmp(argv[i], "-v"))
+        if (!std::strcmp(argv[i], "--target") && i + 1 < argc)
+            t = std::strcmp(argv[++i], "s3") ? CLASSIC : S3;
+        else if (!std::strcmp(argv[i], "--mv") && i + 1 < argc)
+            mv = std::atof(argv[++i]);
+        else if (!std::strcmp(argv[i], "--only") && i + 1 < argc)
+            only = argv[++i];
+        else if (!std::strcmp(argv[i], "-v"))
             verbose = true;
         else
-            mVpeak = std::atof(argv[i]);
+            file = argv[i];
     }
-    std::vector<float> wav;
-    uint32_t rate = 0;
-    if (!std::strcmp(argv[1], "--squelch") && argc >= 3)
-    {
-        int txd = std::atoi(argv[2]);
-        mVpeak = argc >= 4 && std::strcmp(argv[3], "-v") ? std::atof(argv[3]) : 300;
-        bool de = argc >= 5 && std::atoi(argv[4]) == 1;
-        double nstd = argc >= 6 ? std::atof(argv[5]) : 0.0;
-        std::mt19937 rng(7);
-        std::normal_distribution<float> nd(0.0f, 1.0f);
-        hostModemSetup(HOST_MODEM_1200, 0, false);
-        Ax25TxDelay(txd);
-        rate = 38400;
-        for (int i = 0; i < 100; i++)
-        {
-            wav.insert(wav.end(), rate / 2, 0.0f); // closed squelch: digital silence
-            char pkt[96];
-            std::snprintf(pkt, sizeof(pkt), "LU1ABC-9>APE32A,WIDE1-1:>squelch test %03d", i);
-            float y = 0;
-            const float a = expf(-2.0f * (float)M_PI * 300.0f / 38400.0f);
-            std::vector<float> pk;
-            for (uint8_t v : hostTransmit({pkt}))
-            {
-                float x = (v - 127.5f) / 128.0f;
-                if (de)
-                {
-                    y = a * y + (1 - a) * x;
-                    x = y * 4.0f; // back to about full scale at 1200 Hz
-                }
-                pk.push_back(x + (float)nstd * nd(rng));
-            }
-            wav.insert(wav.end(), pk.begin(), pk.end());
-        }
-        wav.insert(wav.end(), rate / 2, 0.0f);
-    }
-    else if (!hostReadWav(argv[1], wav, rate))
-    {
-        std::printf("cannot read %s\n", argv[1]);
-        return 1;
-    }
-    struct V
-    {
-        const char *name;
-        int kind;
-        bool gate, agc, fir, deemph;
-    } vs[] = {{"ideal", 0, 1, 1, 0, 0},    {"fw", 1, 1, 1, 0, 0},     {"fw-nogate", 1, 0, 1, 0, 0},
-              {"fw-noagc", 1, 1, 0, 0, 0}, {"fw-fir", 1, 1, 1, 1, 0}, {"fw-fixed", 1, 0, 0, 1, 0},
-              {"ideal-de", 0, 1, 1, 0, 1}, {"fw-de", 1, 1, 1, 0, 1},  {"fw-fixed-de", 1, 0, 0, 1, 1}};
-    std::vector<Result> res;
-    std::set<std::string> all;
-    for (auto &v : vs)
-    {
-        FrontEnd fe;
-        fe.gate = v.gate;
-        fe.agc = v.agc;
-        fe.firState = v.fir;
-        fe.mVpeak = mVpeak;
-        res.push_back(run(v.name, wav, rate, v.kind, fe, verbose, v.deemph));
-        all.insert(res.back().ids.begin(), res.back().ids.end());
-    }
-    std::printf("file=%s rate=%u mVpeak=%.0f unique_frames_all_variants=%zu\n", argv[1], rate, mVpeak, all.size());
-    std::printf("%-10s %6s %6s  %s\n", "variant", "frames", "unique", "demod bitmap (1=pre/de-emph only, 2=flat only, 3=both)");
-    for (auto &r : res)
-    {
-        std::printf("%-10s %6d %6zu  ", r.name.c_str(), r.frames, r.ids.size());
-        for (auto &kv : r.byDemod)
-            std::printf("[%d]=%d ", kv.first, kv.second);
-        // frames this variant found that the plain firmware copy did not
-        if (r.name != "fw")
-        {
-            int gain = 0, loss = 0;
-            for (auto &id : r.ids)
-                gain += !res[1].ids.count(id);
-            for (auto &id : res[1].ids)
-                loss += !r.ids.count(id);
-            std::printf(" vs fw: +%d -%d", gain, loss);
-        }
-        std::printf("\n");
-    }
+    if (!std::strcmp(argv[1], "matrix"))
+        matrix(t, only);
+    else if (!std::strcmp(argv[1], "wav") && file)
+        wav(t, file, mv, verbose);
+    else
+        return 2;
     return 0;
 }

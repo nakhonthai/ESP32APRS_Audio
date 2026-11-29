@@ -15,6 +15,7 @@
 #endif
 // #include "cppQueue.h"
 #include "fir_filter.h"
+#include "rx_frontend.h"
 
 #include "driver/sdm.h"
 // #include "driver/gptimer.h"
@@ -107,14 +108,7 @@ uint16_t SAMPLERATE = 38400;
 #define OUTPUT_RATE 9600
 uint16_t RESAMPLE_RATIO = (SAMPLERATE / OUTPUT_RATE); // 38400/9600 = 3
 uint16_t BLOCK_SIZE = (SAMPLERATE / 50);              // Must be multiple of resample ratio
-float *audio_buffer = NULL;
-
-// AGC configuration
-#define AGC_TARGET_RMS 0.2f // Target RMS level (-10dBFS)
-#define AGC_ATTACK 0.02f    // Fast attack rate
-#define AGC_RELEASE 0.001f  // Slow release rate
-#define AGC_MAX_GAIN 10.0f
-#define AGC_MIN_GAIN 0.1f
+float *audio_buffer = NULL; // RX front-end work buffer (rx_frontend.cpp)
 
 #ifdef TTGO_TWR
   #define MIC_CTL_SEL_PIN 17
@@ -342,61 +336,13 @@ void LED_Status2(uint8_t r, uint8_t g, uint8_t b)
   // portEXIT_CRITICAL_ISR(&ledMux);
 }
 
-// const float resample_coeffs[FILTER_TAPS] = {
-//   -0.001296,  -0.005406,  -0.012387,  -0.010745,  0.020421,  0.090370,  0.178421,  0.240624,  0.240624,  0.178421,  0.090370,  0.020421,  -0.010745,  -0.012387,  -0.005406,  -0.001296
-// };
-// Filter coefficients (designed for 38400→9600 resampling)
-// cutoff = 4800  # Nyquist for 9600Hz
-const float resample_coeffs[FILTER_TAPS] = {
-    0.003560, 0.038084, 0.161032, 0.297324, 0.297324, 0.161032, 0.038084, 0.003560};
-// Filter instance and buffers
-fir_f32_t resample_fir;
-// float input_buffer[BLOCK_SIZE] = {0};
-// float output_buffer[BLOCK_SIZE / RESAMPLE_RATIO] = {0};
-// float filter_state[FILTER_TAPS + BLOCK_SIZE - 1] = {0};
-void resample_audio(float *input_buffer)
-{
-  // Apply anti-aliasing filter and decimate
-  for (int i = 0; i < BLOCK_SIZE / RESAMPLE_RATIO; i++)
-  {
-    float sum = 0;
-    for (int j = 0; j < FILTER_TAPS; j++)
-    {
-      int index = i * RESAMPLE_RATIO + j;
-      if (index < BLOCK_SIZE)
-      {
-        sum += input_buffer[index] * resample_coeffs[j];
-      }
-    }
-    input_buffer[i] = sum;
-  }
-}
-
-// AGC state
-float agc_gain = 1.0f;
+// RX front end (DC average, level, AGC, decimation): rx_frontend.cpp
+struct RxFrontEnd rxFe;
 
 tcb_t tcb;
 
 // Audio processing
 volatile bool new_samples = false;
-
-float update_agc(float *input_buffer, size_t len)
-{
-  // Calculate RMS of current block
-  float sum_sq = 0;
-  for (int i = 0; i < len; i++)
-  {
-    sum_sq += input_buffer[i] * input_buffer[i];
-  }
-  float rms = sqrtf(sum_sq / len);
-
-  // Adjust gain based on RMS level
-  float error = AGC_TARGET_RMS / (rms + 1e-6f);
-  float rate = (error < 1.0f) ? AGC_RELEASE : AGC_ATTACK;
-  agc_gain = agc_gain * (1.0f - rate) + (agc_gain * error) * rate;
-  agc_gain = fmaxf(fminf(agc_gain, AGC_MAX_GAIN), AGC_MIN_GAIN);
-  return agc_gain;
-}
 
 #define AX25_FLAG 0x7e
 #define AX25_MASK 0xfc      // bit mask of MSb six bits
@@ -457,6 +403,14 @@ uint8_t adc_pins[] = {0, 2, 3, 4}; // ADC1 common pins for ESP32S2/S3 + ESP32C3/
 // extern adc_handle_t adc_handle[SOC_ADC_PERIPH_NUM];
 adc_continuous_handle_t AdcHandle = NULL;
 adc_cali_handle_t AdcCaliHandle = NULL;
+#ifndef ADC_SAMPLE
+static int rxRawToMv(int raw)
+{
+  int mV = 0;
+  adc_cali_raw_to_voltage(AdcCaliHandle, raw, &mV);
+  return mV;
+}
+#endif
 
 // Calculate how many pins are declared in the array - needed as input for the setup function of ADC Continuous
 uint8_t adc_pins_count = sizeof(adc_pins) / sizeof(uint8_t);
@@ -1010,6 +964,11 @@ void afskSetModem(uint8_t val, bool bpf, uint16_t timeSlot, uint16_t preamble, u
     log_d("Error allocating memory for audio buffer");
     return;
   }
+#ifdef ADC_SAMPLE
+  rxFeInit(&rxFe, audio_buffer, BLOCK_SIZE, RESAMPLE_RATIO, true, ModemConfig.modem == MODEM_9600, NULL);
+#else
+  rxFeInit(&rxFe, audio_buffer, BLOCK_SIZE, RESAMPLE_RATIO, false, ModemConfig.modem == MODEM_9600, rxRawToMv);
+#endif
   log_d("Modem: %d, SampleRate: %d, BlockSize: %d", ModemConfig.modem, SAMPLERATE, BLOCK_SIZE);
   ModemConfig.usePWM = 1;
   ModemInit();
@@ -1494,6 +1453,7 @@ void AFSK_deinit()
   }
 
   // Free audio buffer memory
+  rxFe.work = NULL; // the front end uses it as its work buffer
   if (audio_buffer != NULL)
   {
     free(audio_buffer);
@@ -1801,87 +1761,15 @@ void AFSK_Poll(bool SA818, bool RFPower)
           //   break;
 
 #endif
-          tp->avg_sum += adc - tp->avg_buf[tp->avg_idx];
-          tp->avg_buf[tp->avg_idx++] = adc;
-          if (tp->avg_idx >= TCB_AVG_N)
-            tp->avg_idx -= TCB_AVG_N;
-          tp->avg = tp->avg_sum / TCB_AVG_N;
-
-          // carrier detect
-          adcVal = (int)adc - (int)tp->avg;
-          int m = 1;
-          if ((RESAMPLE_RATIO > 1) || (ModemConfig.modem == MODEM_9600))
-          {
-            m = 4;
-          }
-
-          if (x % m == 0)
-          {
-#ifdef ADC_SAMPLE
-            mV = adc;
-#else
-            adc_cali_raw_to_voltage(AdcCaliHandle, adc, &mV);
-#endif
-            mV -= offset;
-            // mVsum += powl(mV, 2); // VRMS = √(1/n)(V1^2 +V2^2 + … + Vn^2)
-            // mV = (adcVal * Vref) >> 12;
-            mVsum += mV * mV; // Accumulate squared voltage values
-            mVsumCount++;
-          }
-
-          float sample = (float)adcVal / 2048.0f * agc_gain;
-          audio_buffer[x] = sample;
+          rxFePush(&rxFe, adc); // DC average, level, gain (rx_frontend.cpp)
         }
         // portEXIT_CRITICAL_ISR(&timerMux);
-        //  Update AGC gain
-        update_agc(audio_buffer, BLOCK_SIZE);
-#ifdef ADC_SAMPLE
-        offset = tp->avg;
-#else
-        adc_cali_raw_to_voltage(AdcCaliHandle, tp->avg, &offset);
-#endif
-
-        if (mVsumCount > 0)
-        {
-          tp->cdt_lvl = mVrms = sqrtl(mVsum / mVsumCount); // RMS voltage  VRMS = √(1/mVsumCount)(mVsum)
-          mVsum = 0;
-          mVsumCount = 0;
-          if (mVrms > 10) // >-40dBm
-          {
-            if (dcd_cnt < 100)
-              dcd_cnt++;
-          }
-          else if (mVrms < 5) // <-46dBm
-          {
-            if (dcd_cnt > 0)
-              dcd_cnt--;
-          }
-          // Tool conversion dBv <--> Vrms at http://sengpielaudio.com/calculator-db-volt.htm
-          // dBV = 20.0F * log10(Vrms);
-          // log_d("Audio dc_offset=%d mVrms=%d", offset, mVrms);
-        }
-
-        if ((dcd_cnt > 3) || (ModemConfig.modem == MODEM_9600))
-        {
-          tp->cdt = true;
-          //  Process audio block
-          if (RESAMPLE_RATIO > 1)
-            resample_audio(audio_buffer);
-
-          // Process audio block
-          int16_t sample;
-
-          for (int i = 0; i < BLOCK_SIZE / RESAMPLE_RATIO; i++)
-          {
-            // Convert back to 12-bit audio (0-4095)
-            sample = (int16_t)(audio_buffer[i] * 2048.0F);
-            MODEM_DECODE(sample, mVrms);
-          }
-        }
-        else
-        {
-          tp->cdt = false;
-        }
+        // Level, AGC, level detector, decimation, MODEM_DECODE() per sample (rx_frontend.cpp)
+        rxFeEndBlock(&rxFe, MODEM_DECODE);
+        tp->avg = rxFe.avg;
+        offset = rxFe.offsetMv;
+        tp->cdt_lvl = mVrms = rxFe.mVrms;
+        tp->cdt = rxFe.cdt;
         //digitalWrite(15, LOW);
       }
     }

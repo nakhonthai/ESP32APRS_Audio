@@ -1,0 +1,212 @@
+// RX front end (rx_frontend.cpp): with the v1.8d options it must feed MODEM_DECODE() exactly what the
+// inline code of AFSK_Poll() fed it before the move. The reference below is that code, copied from
+// AFSK.cpp v1.8d (classic ESP32 with ADC_SAMPLE, and the ADC continuous path of S3/C3/C6).
+#include <cmath>
+#include <cstring>
+#include <random>
+#include <vector>
+#include "rx_frontend.h"
+#include "test.h"
+
+namespace legacy
+{
+// ---- copied from AFSK.cpp v1.8d ----
+#define TCB_AVG_N 125
+#define FILTER_TAPS 8
+#define AGC_TARGET_RMS 0.2f
+#define AGC_ATTACK 0.02f
+#define AGC_RELEASE 0.001f
+#define AGC_MAX_GAIN 10.0f
+#define AGC_MIN_GAIN 0.1f
+static uint16_t BLOCK_SIZE, RESAMPLE_RATIO;
+static bool modem9600, adcSample;
+static const float resample_coeffs[FILTER_TAPS] = {0.003560, 0.038084, 0.161032, 0.297324,
+                                                   0.297324, 0.161032, 0.038084, 0.003560};
+static float audio_buffer[576];
+static float agc_gain;
+static int offset, mVrms, mVsumCount;
+static long mVsum;
+static uint8_t dcd_cnt;
+static struct
+{
+    uint16_t avg;
+    int avg_sum;
+    uint16_t avg_buf[TCB_AVG_N];
+    uint8_t avg_idx;
+    int cdt_lvl;
+    uint8_t cdt;
+} tcb, *tp = &tcb;
+static int cali(int raw) { return (int)std::lround(raw * 950.0 / 4095.0); }
+
+static void resample_audio(float *input_buffer)
+{
+    for (int i = 0; i < BLOCK_SIZE / RESAMPLE_RATIO; i++)
+    {
+        float sum = 0;
+        for (int j = 0; j < FILTER_TAPS; j++)
+        {
+            int index = i * RESAMPLE_RATIO + j;
+            if (index < BLOCK_SIZE)
+                sum += input_buffer[index] * resample_coeffs[j];
+        }
+        input_buffer[i] = sum;
+    }
+}
+static float update_agc(float *input_buffer, size_t len)
+{
+    float sum_sq = 0;
+    for (int i = 0; i < (int)len; i++)
+        sum_sq += input_buffer[i] * input_buffer[i];
+    float rms = sqrtf(sum_sq / len);
+    float error = AGC_TARGET_RMS / (rms + 1e-6f);
+    float rate = (error < 1.0f) ? AGC_RELEASE : AGC_ATTACK;
+    agc_gain = agc_gain * (1.0f - rate) + (agc_gain * error) * rate;
+    agc_gain = fmaxf(fminf(agc_gain, AGC_MAX_GAIN), AGC_MIN_GAIN);
+    return agc_gain;
+}
+static void reset(uint16_t block, uint16_t ratio, bool m9600, bool mvInput)
+{
+    BLOCK_SIZE = block;
+    RESAMPLE_RATIO = ratio;
+    modem9600 = m9600;
+    adcSample = mvInput;
+    std::memset(&tcb, 0, sizeof(tcb));
+    std::memset(audio_buffer, 0, sizeof(audio_buffer));
+    tp->avg = 2048;
+    agc_gain = 1.0f;
+    offset = mVrms = mVsumCount = 0;
+    mVsum = 0;
+    dcd_cnt = 0;
+}
+template <typename F> static void block(const int16_t *in, F MODEM_DECODE)
+{
+    int mV, adcVal;
+    mVsum = 0;
+    mVsumCount = 0;
+    for (int x = 0; x < BLOCK_SIZE; x++)
+    {
+        int16_t adc = in[x];
+        tp->avg_sum += adc - tp->avg_buf[tp->avg_idx];
+        tp->avg_buf[tp->avg_idx++] = adc;
+        if (tp->avg_idx >= TCB_AVG_N)
+            tp->avg_idx -= TCB_AVG_N;
+        tp->avg = tp->avg_sum / TCB_AVG_N;
+        adcVal = (int)adc - (int)tp->avg;
+        int m = 1;
+        if ((RESAMPLE_RATIO > 1) || modem9600)
+            m = 4;
+        if (x % m == 0)
+        {
+            mV = adcSample ? adc : cali(adc);
+            mV -= offset;
+            mVsum += mV * mV;
+            mVsumCount++;
+        }
+        float sample = (float)adcVal / 2048.0f * agc_gain;
+        audio_buffer[x] = sample;
+    }
+    update_agc(audio_buffer, BLOCK_SIZE);
+    offset = adcSample ? tp->avg : cali(tp->avg);
+    if (mVsumCount > 0)
+    {
+        tp->cdt_lvl = mVrms = sqrtl(mVsum / mVsumCount);
+        mVsum = 0;
+        mVsumCount = 0;
+        if (mVrms > 10)
+        {
+            if (dcd_cnt < 100)
+                dcd_cnt++;
+        }
+        else if (mVrms < 5)
+        {
+            if (dcd_cnt > 0)
+                dcd_cnt--;
+        }
+    }
+    if ((dcd_cnt > 3) || modem9600)
+    {
+        tp->cdt = true;
+        if (RESAMPLE_RATIO > 1)
+            resample_audio(audio_buffer);
+        int16_t sample;
+        for (int i = 0; i < BLOCK_SIZE / RESAMPLE_RATIO; i++)
+        {
+            sample = (int16_t)(audio_buffer[i] * 2048.0F);
+            MODEM_DECODE(sample, mVrms);
+        }
+    }
+    else
+        tp->cdt = false;
+}
+// ---- end of copy ----
+} // namespace legacy
+
+static std::vector<std::pair<int16_t, uint16_t>> gotNew;
+static void sinkNew(int16_t s, uint16_t mv) { gotNew.push_back({s, mv}); }
+static int cali(int raw) { return (int)std::lround(raw * 950.0 / 4095.0); }
+
+// Input: silence, a burst of tones, loud clipped audio, noise, silence again (exercises the AGC,
+// the level detector in both directions and the DC average)
+static std::vector<int16_t> signal(bool mvInput, int blocks, int block)
+{
+    std::mt19937 rng(3);
+    std::normal_distribution<double> n(0, 1);
+    std::vector<int16_t> v;
+    double bias = mvInput ? 500 : 2048, amp = mvInput ? 450 : 1900;
+    for (int i = 0; i < blocks * block; i++)
+    {
+        double t = i / 9600.0, x;
+        int seg = (i / block) % 40;
+        if (seg < 8)
+            x = n(rng) * 0.002; // closed squelch
+        else if (seg < 20)
+            x = 0.6 * sin(2 * M_PI * ((i / 8) % 2 ? 1200 : 2200) * t);
+        else if (seg < 26)
+            x = 1.8 * sin(2 * M_PI * 1200 * t); // clipped by the ADC
+        else if (seg < 34)
+            x = n(rng) * 0.3;
+        else
+            x = 0;
+        double y = bias + amp * x;
+        double top = mvInput ? 950 : 4095;
+        v.push_back((int16_t)std::lround(y < 0 ? 0 : (y > top ? top : y)));
+    }
+    return v;
+}
+
+static void compare(uint16_t block, uint16_t ratio, bool m9600, bool mvInput)
+{
+    auto in = signal(mvInput, 200, block);
+    legacy::reset(block, ratio, m9600, mvInput);
+    std::vector<std::pair<int16_t, uint16_t>> gotOld;
+    for (size_t b = 0; b + block <= in.size(); b += block)
+        legacy::block(&in[b], [&](int16_t s, int mv) { gotOld.push_back({s, (uint16_t)mv}); });
+
+    static float work[576];
+    RxFrontEnd fe;
+    rxFeInit(&fe, work, block, ratio, mvInput, m9600, mvInput ? nullptr : cali);
+    gotNew.clear();
+    for (size_t b = 0; b + block <= in.size(); b += block)
+    {
+        for (int i = 0; i < block; i++)
+            rxFePush(&fe, in[b + i]);
+        rxFeEndBlock(&fe, sinkNew);
+        CHECK(fe.avg == legacy::tp->avg || b + block < in.size()); // final state compared below
+    }
+    CHECK(gotOld.size() > 1000);
+    CHECK(gotOld.size() == gotNew.size());
+    size_t diff = 0;
+    for (size_t i = 0; i < gotOld.size() && i < gotNew.size(); i++)
+        diff += gotOld[i] != gotNew[i];
+    CHECK(diff == 0);
+    CHECK(fe.avg == legacy::tp->avg);
+    CHECK(fe.mVrms == legacy::mVrms);
+    CHECK(fe.offsetMv == legacy::offset);
+    CHECK(fe.cdt == (bool)legacy::tp->cdt);
+}
+
+TEST(rxfrontend_same_as_v18d_classic_esp32) { compare(384, 1, false, true); }      // 9600 Hz, mV input
+TEST(rxfrontend_same_as_v18d_s3_28k8) { compare(576, 3, false, false); }           // 28.8 kHz raw, /3
+TEST(rxfrontend_same_as_v18d_c3_19k2) { compare(384, 2, false, false); }           // 19.2 kHz raw, /2
+TEST(rxfrontend_same_as_v18d_9600_baud) { compare(384, 1, true, false); }          // G3RUH, 38.4 kHz
+
