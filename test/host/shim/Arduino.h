@@ -1,6 +1,11 @@
 // Minimal Arduino/ESP32 API for compiling the portable modem/AX.25 code on a PC (host tests).
 // Only what the code under test needs. Time is simulated: tests advance it with hostAdvanceMs().
 #pragma once
+
+// Classic ESP32 / S3: 3 UARTs (soc_caps.h). C3/C6 have 2; the host tests model the classic chip.
+#ifndef SOC_UART_NUM
+#define SOC_UART_NUM 3
+#endif
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
