@@ -1,5 +1,5 @@
 // Own RF echo: count the packets this station puts on RF and the ones a digipeater repeated
-// back (heard here). The Diagnostics page shows "repeated by LU8EB-2 4 min ago" or a warning
+// back (heard here). The Diagnostics page shows "repeated by N0CALL-2 4 min ago" or a warning
 // when the last transmissions got no repeat at all. Rules in rfecho.h.
 #include "main.h"
 #include "millis64.h"
