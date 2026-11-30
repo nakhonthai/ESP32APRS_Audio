@@ -31,6 +31,7 @@
 #include "millis64.h"
 #include "webfeed.h"
 #include "supervisor.h"
+#include "build_info.h"
 #include "objects.h"
 #include "kisstcp.h"
 #include "inet2rf.h"
@@ -162,6 +163,7 @@ static void apiInfo(AsyncWebServerRequest *request)
     StandByTick = millis() + (config.pwr_stanby_delay * 1000); // someone is watching: keep the power save standby away (as the old dashboard did)
     JsonDocument doc;
     doc["version"] = String(VERSION) + VERSION_BUILD;
+    doc["build"] = FW_BUILD_ID; // git commit + build time (tools/build_info.py)
     doc["host"] = config.host_name;
     doc["chip"] = ESP.getChipModel();
     doc["cpuMhz"] = ESP.getCpuFreqMHz();
@@ -816,6 +818,7 @@ static void apiAbout(AsyncWebServerRequest *request)
     JsonDocument doc;
     doc["board"] = boardName();
     doc["version"] = String(VERSION) + VERSION_BUILD;
+    doc["build"] = FW_BUILD_ID; // git commit + build time (tools/build_info.py)
     doc["rfModule"] = config.rf_type < 9 ? RF_TYPE[config.rf_type] : "?";
     doc["chip"] = ESP.getChipModel();
     doc["revision"] = ESP.getChipRevision();

@@ -12,6 +12,7 @@ pages.diag = async (main) => {
     $('#dg').innerHTML =
       card('Start and health', rows([
         ['Firmware', 'V' + esc(i.version)],
+        ['Build', esc(i.build || '-')],
         ['Uptime', fmtUptime(i.uptime)],
         ['Last start', esc(i.resetCause || '-')],
         ['Supervisor restart', i.lastRestart ? '<span class="warn">' + esc(i.lastRestart) + '</span>' : 'none'],

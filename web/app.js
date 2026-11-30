@@ -244,7 +244,7 @@ async function dashboard(main) {
         ['APRS-IS server', esc(n.aprsHost) + ':' + n.aprsPort],
       ])) +
       card('System', rows([
-        ['Firmware', esc(i.version)],
+        ['Firmware', esc(i.version) + (i.build ? ' <span class="muted">' + esc(i.build) + '</span>' : '')],
         i.resetCause && ['Last start', esc(i.resetCause) + (i.lastRestart ? ' <span class="warn">&middot; supervisor: ' + esc(i.lastRestart) + '</span>' : '')],
         ['Chip', esc(i.chip) + ' @ ' + i.cpuMhz + ' MHz'],
         ['RAM free', kb(i.heap) + ' / ' + kb(i.heapSize) + ' (min ' + kb(i.heapMin) + ')' + bar(i.heapSize - i.heap, i.heapSize)],

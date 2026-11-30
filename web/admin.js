@@ -128,6 +128,7 @@ pages.about = async (main) => {
     card('System', rows([
       ['Board', esc(a.board)],
       ['Firmware', 'V' + esc(a.version)],
+      ['Build', esc(a.build || '-')],
       ['RF module', esc(a.rfModule)],
       ['Chip', esc(a.chip) + ' rev ' + a.revision],
       ['Chip ID', esc(a.chipId)],

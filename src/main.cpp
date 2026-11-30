@@ -8,6 +8,7 @@
 */
 
 #include <Arduino.h>
+#include "build_info.h" // FW_BUILD_ID (tools/build_info.py)
 #include <AsyncTCP.h>
 #include <esp_task_wdt.h>
 #include "main.h"
@@ -3904,7 +3905,7 @@ void setup()
     }
 
     Serial.println();
-    Serial.println("Start ESP32APRS_Audio V" + String(VERSION));
+    Serial.println("Start ESP32APRS_Audio V" + String(VERSION) + VERSION_BUILD + " build " FW_BUILD_ID);
     Serial.println("Push BOOT after 3 sec for Factory Default config.");
 
 // if (!EEPROM.begin(EEPROM_SIZE))
