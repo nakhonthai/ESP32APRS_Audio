@@ -979,6 +979,7 @@ void configFromJson(JsonDocument &doc, Configuration &config)
     config.uart1_rx_gpio = doc["uart1RX"];
     config.uart1_rts_gpio = doc["uart1RTS"];
     // #if SOC_UART_NUM > 2
+    config.uart2_enable = doc["uart2En"]; // was saved but never read back: UART2 always off (issue #65)
     config.uart2_baudrate = doc["uart2BR"];
     config.uart2_tx_gpio = doc["uart2TX"];
     config.uart2_rx_gpio = doc["uart2RX"];

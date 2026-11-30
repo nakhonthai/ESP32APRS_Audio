@@ -157,3 +157,31 @@ TEST(config_missing_files)
     CHECK(!loadConfiguration(CFG, r));
     CHECK(!loadConfigurationWithBackup(CFG, r));
 }
+
+// Issue #65: UART2 (GPS on GPIO16/17) turned itself off after Save: uart2En was written to the file
+// but never read back, so it was off after every load (and at boot).
+TEST(config_uart_ports_roundtrip)
+{
+    hostFsReset();
+    Configuration a = makeConfig("LU1ABC", "rotate.aprs2.net");
+    a.uart0_enable = true;
+    a.uart0_baudrate = 115200;
+    a.uart1_enable = true;
+    a.uart1_baudrate = 4800;
+    a.uart1_rx_gpio = 18;
+    a.uart1_tx_gpio = 19;
+    a.uart2_enable = true;
+    a.uart2_baudrate = 9600;
+    a.uart2_rx_gpio = 16;
+    a.uart2_tx_gpio = 17;
+    CHECK(saveConfiguration(CFG, a));
+    Configuration b;
+    memset(&b, 0, sizeof(b));
+    CHECK(loadConfiguration(CFG, b));
+    CHECK(b.uart0_enable);
+    CHECK(b.uart1_enable);
+    CHECK(b.uart2_enable);
+    CHECK_EQ_INT(b.uart2_baudrate, 9600);
+    CHECK_EQ_INT(b.uart2_rx_gpio, 16);
+    CHECK_EQ_INT(b.uart2_tx_gpio, 17);
+}
